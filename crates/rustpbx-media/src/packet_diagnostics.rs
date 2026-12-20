@@ -1,6 +1,4 @@
 //! Application-owned snapshots from existing RTP observers and transport stats.
-//! Lower-level socket/decrypt/drop totals are not exposed by official rustrtc.
-//! No task, callback or history is installed here.
 use crate::leg::{Leg, LegInner};
 use rustrtc::stats::StatsProvider;
 use serde::Serialize;
@@ -15,9 +13,16 @@ pub struct LegPacketSnapshot {
     pub pipeline_ingress: u64,
     /// Existing plaintext egress observation, before protect/socket submission.
     pub pipeline_egress: u64,
+    /// Completed writes via the awaited RTP sender.
+    pub rtp_local_writes: u64,
+    /// Successful local writes via the direct or deferred relay transport.
+    pub relay_local_writes: u64,
+    /// Immediate or deferred relay writes rejected by the transport.
+    pub relay_write_failures: u64,
     pub recording_queue_drops: u64,
     pub advertised_addr: Option<String>,
     pub peer_advertised_addr: Option<String>,
+    pub remote_media_addr: Option<String>,
     pub peer_state: String,
     pub ice_state: String,
     pub signaling_state: String,
@@ -28,7 +33,7 @@ pub struct LegPacketSnapshot {
     /// Vendor stats retain their original meanings. In particular txPackets
     /// is not a completion total for the direct/deferred relay fast path.
     pub transport_stats: Vec<serde_json::Value>,
-    pub unmeasured_boundaries: [&'static str; 3],
+    pub unmeasured_boundaries: [&'static str; 4],
 }
 impl LegPacketSnapshot {
     pub(crate) fn capture(leg: &LegInner) -> Self {
@@ -66,9 +71,13 @@ impl LegPacketSnapshot {
             accepted_rtp: leg.pc().received_rtp_packets(),
             pipeline_ingress: tap.ingress_packets,
             pipeline_egress: tap.egress_packets,
+            rtp_local_writes: tap.rtp_local_writes,
+            relay_local_writes: tap.relay_local_writes,
+            relay_write_failures: tap.relay_write_failures,
             recording_queue_drops: tap.recording_queue_drops,
             advertised_addr: leg.advertised_addr(),
             peer_advertised_addr: leg.peer_advertised_addr(),
+            remote_media_addr: leg.remote_media_addr(),
             peer_state: format!("{:?}", *leg.pc().subscribe_peer_state().borrow()),
             ice_state: format!("{:?}", *leg.pc().subscribe_ice_connection_state().borrow()),
             signaling_state: format!("{:?}", leg.pc().signaling_state()),
@@ -91,8 +100,9 @@ impl LegPacketSnapshot {
             transport_stats,
             unmeasured_boundaries: [
                 "raw_socket_reads",
-                "socket_send_completion",
                 "parse_decrypt_drop_totals",
+                "pre_submission_egress_drops",
+                "remote_packet_receipt",
             ],
         }
     }
@@ -115,7 +125,7 @@ impl LegPacketDiagnostics {
             session_id = %self.session_id, root_session_id = %self.root_session_id,
             leg_id = %leg.id(), direction = "peer_to_pbx_and_pbx_to_peer", event = "final",
             elapsed_ms = self.started.elapsed().as_millis() as u64,
-            lower_level_evidence = "rustrtc ICE/RTP logs; raw socket/decrypt/drop totals are unmeasured",
+            lower_level_evidence = "RTP local write outcomes; peer receipt requires remote evidence",
             snapshot = %serde_json::to_string(&snapshot).unwrap_or_default(), "media.packet_stages");
         self.latest = Some(snapshot);
     }

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use dashmap::DashMap;
 use parking_lot::Mutex;
-use rustrtc::peer_connection::RtpObserver;
+use rustrtc::peer_connection::{RtpObserver, RtpRelaySendOutcome};
 use rustrtc::rtp::RtpPacket;
 use tokio::sync::broadcast;
 use tracing::{info, trace};
@@ -113,6 +113,9 @@ pub struct DtmfEvent {
 pub(crate) struct TapStats {
     pub ingress_packets: u64,
     pub egress_packets: u64,
+    pub rtp_local_writes: u64,
+    pub relay_local_writes: u64,
+    pub relay_write_failures: u64,
     pub recording_queue_drops: u64,
     /// Video-queue drops (recorded while video capture is enabled).
     pub video_queue_drops: u64,
@@ -171,6 +174,9 @@ pub struct IngressTap {
     unknown_pt: AtomicU8,
     unknown_pt_ssrc: AtomicU64,
     egress_packets: AtomicU64,
+    rtp_local_writes: AtomicU64,
+    relay_local_writes: AtomicU64,
+    relay_write_failures: AtomicU64,
     audio_packet_samples_enabled: AtomicBool,
     audio_packet_samples: Mutex<Option<AudioPacketSamples>>,
     /// Whether to keep populating `ingress_ssrc_pts` on the hot path. The map
@@ -260,6 +266,9 @@ impl IngressTap {
             unknown_pt: AtomicU8::new(0),
             unknown_pt_ssrc: AtomicU64::new(0),
             egress_packets: AtomicU64::new(0),
+            rtp_local_writes: AtomicU64::new(0),
+            relay_local_writes: AtomicU64::new(0),
+            relay_write_failures: AtomicU64::new(0),
             audio_packet_samples_enabled: AtomicBool::new(false),
             audio_packet_samples: Mutex::new(None),
             track_ingress_ssrc_pts: AtomicBool::new(true),
@@ -390,6 +399,9 @@ impl IngressTap {
         TapStats {
             ingress_packets: self.ingress_packets.load(Ordering::Relaxed),
             egress_packets: self.egress_packets.load(Ordering::Relaxed),
+            rtp_local_writes: self.rtp_local_writes.load(Ordering::Relaxed),
+            relay_local_writes: self.relay_local_writes.load(Ordering::Relaxed),
+            relay_write_failures: self.relay_write_failures.load(Ordering::Relaxed),
             recording_queue_drops: self
                 .recorder_sender
                 .as_ref()
@@ -574,6 +586,22 @@ impl RtpObserver for IngressTap {
     fn on_egress(&self, packet: &RtpPacket, dst_addr: std::net::SocketAddr) {
         self.process(PacketDirection::Egress, packet, dst_addr);
     }
+
+    fn on_send_complete(&self, _ssrc: u32, _payload_type: u8, _bytes: usize) {
+        self.rtp_local_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_relay_send_result(&self, _ssrc: u32, _payload_type: u8, outcome: RtpRelaySendOutcome) {
+        match outcome {
+            RtpRelaySendOutcome::Sent { .. } => {
+                self.relay_local_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            RtpRelaySendOutcome::NotDelivered { .. } => {
+                self.relay_write_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -605,6 +633,22 @@ mod tests {
         let s = tap.stats();
         assert_eq!(s.ingress_packets, 3);
         assert_eq!(s.egress_packets, 2);
+    }
+
+    #[test]
+    fn local_write_outcomes_are_independent_of_plaintext_egress_observations() {
+        let tap = IngressTap::new(8, Vec::new(), None);
+        tap.on_send_complete(1234, 0, 172);
+        for deferred in [false, true] {
+            tap.on_relay_send_result(1234, 0, RtpRelaySendOutcome::Sent { bytes: 172, deferred });
+            tap.on_relay_send_result(1234, 0, RtpRelaySendOutcome::NotDelivered { deferred });
+        }
+
+        let stats = tap.stats();
+        assert_eq!(stats.egress_packets, 0);
+        assert_eq!(stats.rtp_local_writes, 1);
+        assert_eq!(stats.relay_local_writes, 2);
+        assert_eq!(stats.relay_write_failures, 2);
     }
 
     /// Payload types outside the negotiated audio/DTMF set are counted as
